@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  qualite:
+    runs-on: ubuntu-latest
+    steps:
+      # Versions : https://github.com/actions/checkout/releases
+      - uses: actions/checkout@v4
+      # Versions : https://github.com/actions/setup-node/releases
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run lint -- --max-warnings=0
+      - run: npm test
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      # Versions : https://github.com/actions/checkout/releases
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Installer gitleaks
+        run: curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar xz -C /usr/local/bin gitleaks
+      - run: gitleaks git -v --no-banner --redact .
+
+  revue-ia:
+    if: github.event_name == 'pull_request'
+    needs: [qualite, secrets]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Vérifier le secret Copilot
+        id: secret-copilot
+        env:
+          COPILOT_PAT: ${{ secrets.COPILOT_PAT }}
+        run: |
+          if [ -n "$COPILOT_PAT" ]; then
+            echo "disponible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "revue IA sautée"
+            echo "disponible=false" >> "$GITHUB_OUTPUT"
+          fi
+      # Versions : https://github.com/actions/checkout/releases
+      - uses: actions/checkout@v4
+        if: steps.secret-copilot.outputs.disponible == 'true'
+        with:
+          fetch-depth: 0
+      # Versions : https://github.com/actions/setup-node/releases
+      - uses: actions/setup-node@v4
+        if: steps.secret-copilot.outputs.disponible == 'true'
+        with:
+          node-version: 26
+      - name: Installer Copilot CLI
+        if: steps.secret-copilot.outputs.disponible == 'true'
+        run: npm install -g @github/copilot
+      - name: Préparer le diff
+        if: steps.secret-copilot.outputs.disponible == 'true'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" -- . ':(exclude)**/package-lock.json' > pr.diff
+      - name: Relire la pull request avec Copilot
+        if: steps.secret-copilot.outputs.disponible == 'true'
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_PAT }}
+        run: copilot -p "Relis la pull request dont le diff est dans pr.diff, selon ta consigne." --agent relecteur-pr -s --no-ask-user --allow-all-tools --deny-tool=write --deny-tool=shell --max-ai-credits 30 > revue.md
+      - name: Publier la revue
+        if: steps.secret-copilot.outputs.disponible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR_NUMBER" --body-file revue.md
